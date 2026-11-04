@@ -8,6 +8,9 @@ use cleat::android::{
 };
 use std::path::Path;
 
+mod notifications;
+pub use notifications::{DownloadProgress, notify_update};
+
 fn context<'a>(env: &mut Env<'a>) -> jni::errors::Result<JObject<'a>> {
     env.call_static_method(
         jni_str!("android/app/ActivityThread"),

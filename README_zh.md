@@ -14,7 +14,7 @@ FGO 日服 Android 汉化模块，基于 [cleat](https://github.com/jhq223/cleat
 
 模块每 24 小时检查翻译和 APK 更新。剧情资源从本仓库的 [resources Release](https://github.com/jhq223/cleat-fgo/releases/tag/resources) 下载，APK 从 [cleat-fgo-build](https://github.com/jhq223/cleat-fgo-build/releases/latest) 下载。
 
-APK 下载完成后，在 Android 下载通知中打开安装包。翻译更新完成后重启游戏。
+允许游戏发送通知后，可在通知栏查看 APK 下载进度，完成后点击安装。翻译更新完成后重启游戏。
 
 ## 导入 Chaldea
 

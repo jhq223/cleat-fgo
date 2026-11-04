@@ -117,11 +117,22 @@ pub fn download(
     size: u64,
     sha256: &str,
 ) -> Result<(), String> {
+    download_with_progress(client, url, path, size, sha256, |_, _| {})
+}
+
+pub fn download_with_progress(
+    client: &Client,
+    url: &str,
+    path: &Path,
+    size: u64,
+    sha256: &str,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<(), String> {
     let mirror = crate::APP
         .get()
         .and_then(|app| app.config.github_mirror.as_deref());
     let routed = github_url(url, mirror)?;
-    download_from(client, &routed, url, path, size, sha256)
+    download_from(client, &routed, url, path, size, sha256, &mut progress)
 }
 
 fn download_from(
@@ -131,8 +142,10 @@ fn download_from(
     path: &Path,
     size: u64,
     sha256: &str,
+    progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), String> {
     if file_matches(path, size, sha256)? {
+        progress(size, size);
         return Ok(());
     }
     fs::create_dir_all(path.parent().ok_or("missing download directory")?)
@@ -148,6 +161,7 @@ fn download_from(
     if file.metadata().map_err(|e| e.to_string())?.len() > size {
         file.set_len(0).map_err(|e| e.to_string())?;
     }
+    progress(file.metadata().map_err(|e| e.to_string())?.len(), size);
     let mut failures = 0;
     while file.metadata().map_err(|e| e.to_string())?.len() < size {
         let result = try_urls(primary, original, |url| {
@@ -191,12 +205,25 @@ fn download_from(
                 file.set_len(0)
                     .and_then(|()| file.rewind())
                     .map_err(|e| e.to_string())?;
+                progress(0, size);
             } else {
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|e| e.to_string())?;
             }
-            let copied = std::io::copy(&mut response.take(expected), &mut file)
-                .map_err(|e| e.to_string())?;
+            let mut body = response.take(expected);
+            let mut buffer = [0; 64 * 1024];
+            let mut copied = 0;
+            let start = file.stream_position().map_err(|e| e.to_string())?;
+            loop {
+                let count = body.read(&mut buffer).map_err(|e| e.to_string())?;
+                if count == 0 {
+                    break;
+                }
+                file.write_all(&buffer[..count])
+                    .map_err(|e| e.to_string())?;
+                copied += count as u64;
+                progress(start + copied, size);
+            }
             file.flush()
                 .and_then(|()| file.sync_all())
                 .map_err(|e| e.to_string())?;
@@ -292,6 +319,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("download");
         let client = Client::builder().no_proxy().build().unwrap();
+        let mut progress = Vec::new();
         download_from(
             &client,
             &format!("http://{address}/mirror"),
@@ -299,10 +327,14 @@ mod tests {
             &path,
             6,
             &hex::encode(Sha256::digest(b"abcdef")),
+            &mut |done, total| progress.push((done, total)),
         )
         .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"abcdef");
         assert!(!path.with_extension("part").exists());
+        assert_eq!(progress.first(), Some(&(0, 6)));
+        assert!(progress.contains(&(2, 6)));
+        assert_eq!(progress.last(), Some(&(6, 6)));
         server.join().unwrap();
     }
 
@@ -314,13 +346,53 @@ mod tests {
         let digest = hex::encode(Sha256::digest(b"good"));
         let client = Client::new();
         fs::write(&partial, b"oops").unwrap();
-        assert!(download_from(&client, "", "", &path, 4, &digest).is_err());
+        assert!(download_from(&client, "", "", &path, 4, &digest, &mut |_, _| {}).is_err());
         assert!(!path.exists());
         assert!(!partial.exists());
         fs::write(&partial, b"good").unwrap();
-        download_from(&client, "", "", &path, 4, &digest).unwrap();
+        download_from(&client, "", "", &path, 4, &digest, &mut |_, _| {}).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"good");
     }
+    #[test]
+    fn progress_restarts_when_the_server_sends_a_complete_file() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = [0; 2048];
+            let count = socket.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..count]).contains("bytes=2-5"));
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
+                )
+                .unwrap();
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("download");
+        fs::write(path.with_extension("part"), b"ab").unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut progress = Vec::new();
+        let url = format!("http://{address}/file");
+        download_from(
+            &client,
+            &url,
+            &url,
+            &path,
+            6,
+            &hex::encode(Sha256::digest(b"abcdef")),
+            &mut |done, total| progress.push((done, total)),
+        )
+        .unwrap();
+        assert_eq!(progress, [(2, 6), (0, 6), (6, 6)]);
+        assert_eq!(fs::read(path).unwrap(), b"abcdef");
+        server.join().unwrap();
+    }
+
     #[test]
     fn mirrors_only_explicit_github_hosts() {
         let prefix = Some("https://gh-proxy.com/");

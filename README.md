@@ -14,7 +14,7 @@ Download and install `fgo-mod.apk`, then start the game. The module enables 60 F
 
 The module checks for translation and APK updates every 24 hours. Story resources come from this repository's [resources Release](https://github.com/jhq223/cleat-fgo/releases/tag/resources), and APKs come from [cleat-fgo-build](https://github.com/jhq223/cleat-fgo-build/releases/latest).
 
-Open the APK from the Android download notification when it is ready. Restart the game after translation updates.
+Allow game notifications to see APK download progress, then tap the completed notification to install. Restart the game after translation updates.
 
 ## Import into Chaldea
 

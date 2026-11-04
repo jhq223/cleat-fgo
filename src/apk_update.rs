@@ -88,20 +88,39 @@ pub fn check(client: &Client, base: &Path, download: bool) -> Result<(), String>
         manifest.module_version
     );
     if !download {
+        crate::android::notify_update(&manifest.version)?;
         return Ok(());
     }
     let path = base
         .join("updates")
         .join(format!("fgo-{}.apk", manifest.sha256.to_ascii_lowercase()));
     let marker = path.with_extension("notified");
-    if !file_matches(&path, &manifest)? {
-        download_apk(client, &path, &manifest)?;
+    let downloading = !file_matches(&path, &manifest)?;
+    let mut progress = crate::android::DownloadProgress::default();
+    let result: Result<(), String> = (|| {
+        if downloading {
+            crate::network::download_with_progress(
+                client,
+                &manifest.url,
+                &path,
+                manifest.size,
+                &manifest.sha256,
+                |done, total| progress.update(done, total),
+            )?;
+            progress.verifying();
+        }
+        crate::android::validate_apk(&path, manifest.version_code)?;
+        if downloading || !marker.exists() {
+            crate::android::notify_apk(&path, manifest.size)?;
+            crate::storage::atomic_write(&marker, b"1")?;
+        }
+        progress.completed();
+        Ok(())
+    })();
+    if result.is_err() {
+        progress.failed();
     }
-    crate::android::validate_apk(&path, manifest.version_code)?;
-    if !marker.exists() {
-        crate::android::notify_apk(&path, manifest.size)?;
-        crate::storage::atomic_write(&marker, b"1")?;
-    }
+    result?;
     log::info!("verified APK ready: {}", path.display());
     Ok(())
 }
@@ -128,11 +147,6 @@ fn manifest_url(release: &serde_json::Value) -> Option<&str> {
 
 fn file_matches(path: &Path, manifest: &ApkManifest) -> Result<bool, String> {
     crate::network::file_matches(path, manifest.size, &manifest.sha256)
-}
-
-#[cfg(target_os = "android")]
-fn download_apk(client: &Client, path: &Path, manifest: &ApkManifest) -> Result<(), String> {
-    crate::network::download(client, &manifest.url, path, manifest.size, &manifest.sha256)
 }
 
 #[cfg(test)]
