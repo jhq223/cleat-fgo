@@ -1,15 +1,16 @@
 //! GitHub APK releases: compare installed versions, stream and verify downloads.
+use crate::storage;
 #[cfg(target_os = "android")]
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
-#[cfg(test)]
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "android")]
-const RELEASE_API: &str = "https://api.github.com/repos/jhq223/cleat-fgo-build/releases/latest";
+const LATEST: &str =
+    "https://github.com/jhq223/cleat-fgo-build/releases/latest/download/update.json";
 const MAX_APK: u64 = 1024 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -31,10 +32,10 @@ impl ApkManifest {
             || self.version_code <= 0
             || self.size == 0
             || self.size > MAX_APK
-            || self.sha256.len() != 64
-            || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || !storage::is_digest(&self.sha256)
             || url.scheme() != "https"
             || url.host_str() != Some("github.com")
+            || url.port().is_some()
             || !url
                 .path()
                 .starts_with("/jhq223/cleat-fgo-build/releases/download/")
@@ -59,90 +60,183 @@ impl ApkManifest {
     }
 }
 
-#[cfg(target_os = "android")]
-pub fn check(client: &Client, base: &Path, download: bool) -> Result<(), String> {
-    let bytes = crate::network::bytes(
-        client,
-        RELEASE_API,
-        1024 * 1024,
-        std::time::Duration::from_secs(120),
-    )?;
-    let release: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let Some(url) = manifest_url(&release) else {
-        log::info!("APK release has no update manifest; keeping the installed version");
-        return Ok(());
-    };
-    let bytes = crate::network::bytes(client, url, 64 * 1024, std::time::Duration::from_secs(120))?;
-    let manifest: ApkManifest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+fn parse_manifest(bytes: &[u8]) -> Result<ApkManifest, String> {
+    let mut manifest: ApkManifest = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     manifest.validate()?;
-    if !manifest.newer_than(crate::android::version_code()?, env!("CARGO_PKG_VERSION"))? {
-        return Ok(());
+    manifest.sha256.make_ascii_lowercase();
+    Ok(manifest)
+}
+
+fn apk_path(directory: &Path, manifest: &ApkManifest) -> PathBuf {
+    directory.join(format!("fgo-{}.apk", manifest.sha256))
+}
+
+fn cleanup(directory: &Path, pending: Option<&ApkManifest>) {
+    storage::prune_files(directory, |name| {
+        if name == "available.json" {
+            return pending.is_none();
+        }
+        let Some((stem, extension)) = name.rsplit_once('.') else {
+            return false;
+        };
+        let Some(digest) = stem.strip_prefix("fgo-").filter(|s| storage::is_digest(s)) else {
+            return false;
+        };
+        match extension {
+            "notified" => true,
+            "apk" | "part" => pending.is_none_or(|manifest| digest != manifest.sha256),
+            _ => false,
+        }
+    });
+}
+
+fn pending_update(directory: &Path, installed: i64, module: &str) -> Option<ApkManifest> {
+    let bytes = fs::read(directory.join("available.json")).ok()?;
+    let manifest = parse_manifest(&bytes).ok()?;
+    if manifest.newer_than(installed, module).ok()? {
+        cleanup(directory, Some(&manifest));
+        Some(manifest)
+    } else {
+        cleanup(directory, None);
+        None
     }
-    crate::storage::atomic_write(
-        &base.join("updates/available.json"),
-        &serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
-    )?;
-    log::info!(
-        "APK update available: {} (module {})",
-        manifest.version,
-        manifest.module_version
+}
+
+#[cfg(target_os = "android")]
+pub fn run() {
+    use std::time::Duration;
+    let Some(app) = crate::APP.get() else { return };
+    let directory = app.base.join("updates");
+    let installed = match crate::android::version_code() {
+        Ok(code) => code,
+        Err(error) => {
+            log::warn!("installed APK version: {error}");
+            return;
+        }
+    };
+    let module = env!("CARGO_PKG_VERSION");
+    // An installation restarts the process. Reclaim old APKs even offline
+    // and even when the user has since disabled automatic checks.
+    let mut pending = pending_update(&directory, installed, module);
+    if pending.is_none() || !app.config.check_apk_updates {
+        crate::android::clear_apk_notification();
+    }
+    if !app.config.check_apk_updates {
+        return;
+    }
+    let client = match crate::update::client() {
+        Ok(client) => client,
+        Err(error) => {
+            log::warn!("APK client: {error}");
+            return;
+        }
+    };
+    let interval = Duration::from_secs(app.config.update_interval_hours.clamp(1, 168) * 3600);
+    let retry = Duration::from_secs(15 * 60);
+    let mut shown = None;
+    let mut startup = true;
+    loop {
+        let mut wait = interval;
+        if startup {
+            crate::android::apk_status("正在检查 APK 版本…");
+        }
+        let latest = crate::network::manifest(&client, LATEST, 64 * 1024, |bytes| {
+            let manifest = parse_manifest(bytes)?;
+            Ok(manifest.newer_than(installed, module)?.then_some(manifest))
+        });
+        match latest {
+            Ok(Some(manifest)) => {
+                cleanup(&directory, Some(&manifest));
+                pending = Some(manifest);
+            }
+            Ok(None) => {
+                log::info!("APK is current: versionCode={installed}, module={module}");
+                if pending.is_some() {
+                    crate::android::clear_apk_notification();
+                }
+                pending = None;
+                shown = None;
+                cleanup(&directory, None);
+            }
+            Err(error) => {
+                log::warn!("APK check: {error}; checking cached update");
+                if startup && pending.is_none() {
+                    crate::android::apk_status("暂时无法检查 APK 更新，15 分钟后重试");
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                wait = retry;
+            }
+        }
+        if let Some(manifest) = pending.as_ref()
+            && shown.as_ref() != Some(&manifest.sha256)
+        {
+            match prepare(
+                &client,
+                &directory,
+                manifest,
+                app.config.download_apk_updates,
+            ) {
+                Ok(()) => shown = Some(manifest.sha256.clone()),
+                Err(error) => {
+                    log::warn!("APK update: {error}");
+                    std::thread::sleep(Duration::from_secs(3));
+                    wait = retry;
+                }
+            }
+        }
+        crate::android::apk_status("");
+        startup = false;
+        std::thread::sleep(wait);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn prepare(
+    client: &Client,
+    directory: &Path,
+    manifest: &ApkManifest,
+    download: bool,
+) -> Result<(), String> {
+    let label = format!(
+        "{} · 汉化模块 {}",
+        manifest.version, manifest.module_version
     );
-    if !download {
-        crate::android::notify_update(&manifest.version)?;
-        return Ok(());
+    log::info!("APK update available: {label}");
+    storage::atomic_write(
+        &directory.join("available.json"),
+        &serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?,
+    )?;
+    let path = apk_path(directory, manifest);
+    crate::android::apk_status(&format!("发现新版本 {label}，正在检查缓存…"));
+    let cached = file_matches(&path, manifest)?;
+    if !cached && !download {
+        return crate::android::prompt_update(&label, None);
     }
-    let path = base
-        .join("updates")
-        .join(format!("fgo-{}.apk", manifest.sha256.to_ascii_lowercase()));
-    let marker = path.with_extension("notified");
-    let downloading = !file_matches(&path, &manifest)?;
     let mut progress = crate::android::DownloadProgress::default();
-    let result: Result<(), String> = (|| {
-        if downloading {
+    let result = (|| {
+        if !cached {
             crate::network::download_with_progress(
                 client,
                 &manifest.url,
                 &path,
                 manifest.size,
                 &manifest.sha256,
-                |done, total| progress.update(done, total),
+                |percent, text| progress.update(percent, text),
             )?;
             progress.verifying();
         }
         crate::android::validate_apk(&path, manifest.version_code)?;
-        if downloading || !marker.exists() {
-            crate::android::notify_apk(&path, manifest.size)?;
-            crate::storage::atomic_write(&marker, b"1")?;
+        let partial = path.with_extension("part");
+        if partial.is_file() {
+            let _ = fs::remove_file(partial);
         }
-        progress.completed();
-        Ok(())
+        log::info!("verified APK ready: {}", path.display());
+        crate::android::prompt_update(&label, Some(&path))
     })();
     if result.is_err() {
         progress.failed();
     }
-    result?;
-    log::info!("verified APK ready: {}", path.display());
-    Ok(())
-}
-
-fn manifest_url(release: &serde_json::Value) -> Option<&str> {
-    if release.get("draft")?.as_bool()? || release.get("prerelease")?.as_bool()? {
-        return None;
-    }
-    release.get("assets")?.as_array()?.iter().find_map(|a| {
-        if a.get("name")?.as_str()? != "update.json" {
-            return None;
-        }
-        let url = a.get("browser_download_url")?.as_str()?;
-        let parsed = reqwest::Url::parse(url).ok()?;
-        (parsed.scheme() == "https"
-            && parsed.host_str() == Some("github.com")
-            && parsed
-                .path()
-                .starts_with("/jhq223/cleat-fgo-build/releases/download/")
-            && parsed.path().ends_with("/update.json"))
-        .then_some(url)
-    })
+    result
 }
 
 fn file_matches(path: &Path, manifest: &ApkManifest) -> Result<bool, String> {
@@ -184,9 +278,35 @@ mod tests {
         assert!(file_matches(&path, &manifest()).unwrap());
         fs::write(&path, b"bad").unwrap();
         assert!(!file_matches(&path, &manifest()).unwrap());
-        assert!(
-            manifest_url(&serde_json::json!({"draft":true,"prerelease":false,"assets":[]}))
-                .is_none()
-        );
+        assert!(parse_manifest(b"<html>mirror error</html>").is_err());
+    }
+
+    #[test]
+    fn pending_apk_survives_offline_restart_until_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let updates = dir.path();
+        let current = manifest();
+        let apk = apk_path(updates, &current);
+        let old = updates.join(format!("fgo-{}.apk", "a".repeat(64)));
+        let state = updates.join("available.json");
+        fs::write(&state, serde_json::to_vec(&current).unwrap()).unwrap();
+        for path in [&apk, &old] {
+            fs::write(path, b"apk").unwrap();
+            fs::write(path.with_extension("notified"), b"1").unwrap();
+            fs::write(path.with_extension("part"), b"a").unwrap();
+        }
+        let other = updates.join("fgo-personal.apk");
+        fs::write(&other, b"mine").unwrap();
+        let pending = pending_update(updates, 503, "0.1.9").unwrap();
+        assert!(file_matches(&apk, &pending).unwrap());
+        assert!(apk.with_extension("part").is_file());
+        assert!(!apk.with_extension("notified").exists());
+        assert!(!old.exists());
+        assert!(!old.with_extension("part").exists());
+        assert!(pending_update(updates, 503, "0.2.0").is_none());
+        assert!(!state.exists());
+        assert!(!apk.exists());
+        assert!(!apk.with_extension("part").exists());
+        assert_eq!(fs::read(other).unwrap(), b"mine");
     }
 }

@@ -12,9 +12,13 @@ Download and install `fgo-mod.apk`, then start the game. The module enables 60 F
 
 ## Updates
 
-The module checks for translation and APK updates every 24 hours. Story resources come from this repository's [resources Release](https://github.com/jhq223/cleat-fgo/releases/tag/resources), and APKs come from [cleat-fgo-build](https://github.com/jhq223/cleat-fgo-build/releases/latest).
+The module checks [APK releases](https://github.com/jhq223/cleat-fgo-build/releases/latest) independently on each cold start. While running, it checks for APKs, mappings and [story resources](https://github.com/jhq223/cleat-fgo/releases/tag/resources) every 24 hours by default. Failed checks retry after about 15 minutes.
 
-Allow game notifications to see APK download progress, then tap the completed notification to install. Restart the game after translation updates.
+An Android dialog shows mapping counts, the current resource and APK download progress. Choose 后台继续 to continue in the background. Enable notifications to follow progress there. Restart the game after translation updates.
+
+Once the APK passes verification, choose 立即更新 to update or 退出游戏 to exit. If Android asks for permission to install from this source, return to the game and tap 立即更新 again after granting it. Android asks for confirmation before installation. With automatic downloads disabled, the button opens the release page.
+
+Downloads resume after interruptions. A pending APK is reused until installed, then removed on the next launch. Successful resource updates keep the active pack and reuse unchanged files.
 
 ## Import into Chaldea
 
@@ -33,7 +37,7 @@ Configuration is created on first launch at `Android/data/com.aniplex.fategrando
 | Setting | Default | Purpose |
 |---|---|---|
 | `auto_update` | `true` | Update translation mappings and resource packs |
-| `update_interval_hours` | `24` | Check interval, from 1 to 168 hours |
+| `update_interval_hours` | `24` | Periodic check interval from 1 to 168 hours. Cold starts also check the APK |
 | `resource_manifest_url` | `manifest.json` in this repository's resources Release | Story resource URL; set to `null` to disable |
 | `github_mirror` | `https://gh-proxy.com` | GitHub download mirror; set to `null` for direct access |
 | `record_missing` | `true` | Record untranslated text in `missing-text.jsonl` |
@@ -74,4 +78,4 @@ Place cleat next to this repository and follow its [build guide](https://github.
 cargo ndk -t arm64-v8a build --release --locked
 ```
 
-The library is written to `target/aarch64-linux-android/release/libcleat_fgo.so`. See [cleat-fgo-build](https://github.com/jhq223/cleat-fgo-build) for APK packaging.
+The library is written to `target/aarch64-linux-android/release/libcleat_fgo.so`. The complete `lib.zip` also requires `updates.dex`, built by the [module workflow](.github/workflows/release.yml). [cleat-fgo-build](https://github.com/jhq223/cleat-fgo-build) includes the dialog and install request permission before signing. Replacing only the shared library in an older APK will leave the dialog unavailable.

@@ -21,13 +21,8 @@ pub struct Resources {
 impl Resources {
     pub fn load(base: &Path, generation: u64) -> Self {
         let mut dirs = vec![base.join("cache/mappings")];
-        for active in ["active-pack"] {
-            if let Ok(id) = fs::read_to_string(base.join("cache").join(active)) {
-                let id = id.trim();
-                if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    dirs.push(base.join("cache/packs").join(id));
-                }
-            }
+        if let Some(active) = crate::update::active_pack(&base.join("cache")) {
+            dirs.push(active);
         }
         dirs.push(base.to_owned());
         dirs.push(base.join("overrides"));

@@ -28,17 +28,22 @@ jobs:
         with:
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
-      - name: Build ARM64 library
+      - name: Build ARM64 library and Android update UI
         working-directory: cleat-fgo
         run: |
-          sdkmanager 'ndk;27.0.12077973'
+          sdkmanager 'ndk;27.0.12077973' 'platforms;android-36' 'build-tools;35.0.0'
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
           cargo install cargo-ndk --locked
           cargo ndk -t arm64-v8a build --release --locked
-          mkdir dist
+          mkdir -p dist target/ui-classes target/ui-dex
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          javac --release 8 -encoding UTF-8 -cp "$ANDROID_JAR" -d target/ui-classes android/UpdateDialog.java
+          "$ANDROID_HOME/build-tools/35.0.0/d8" --min-api 24 --lib "$ANDROID_JAR" \
+            --output target/ui-dex target/ui-classes/org/cleat/fgo/*.class
+          cp target/ui-dex/classes.dex dist/updates.dex
           cp target/aarch64-linux-android/release/libcleat_fgo.so dist/
           cd dist
-          zip ../lib.zip libcleat_fgo.so
+          zip ../lib.zip libcleat_fgo.so updates.dex
       - uses: actions/upload-artifact@v4
         with:
           name: module-arm64

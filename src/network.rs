@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn github_url(original: &str, mirror: Option<&str>) -> Result<String, String> {
@@ -47,24 +47,10 @@ pub fn github_url(original: &str, mirror: Option<&str>) -> Result<String, String
     Ok(format!("{}/{}", mirror.trim_end_matches('/'), original))
 }
 
-pub fn get(client: &Client, original: &str, etag: Option<&str>) -> Result<Response, String> {
-    get_with_timeout(client, original, etag, std::time::Duration::from_secs(120))
-}
-
-pub fn get_with_timeout(
-    client: &Client,
-    original: &str,
-    etag: Option<&str>,
-    timeout: std::time::Duration,
-) -> Result<Response, String> {
-    with_response(client, original, etag, timeout, Ok)
-}
-
 pub fn with_response<T>(
     client: &Client,
     original: &str,
     etag: Option<&str>,
-    timeout: std::time::Duration,
     mut consume: impl FnMut(Response) -> Result<T, String>,
 ) -> Result<T, String> {
     let mirror = crate::APP
@@ -72,7 +58,7 @@ pub fn with_response<T>(
         .and_then(|app| app.config.github_mirror.as_deref());
     let routed = github_url(original, mirror)?;
     try_urls(&routed, original, |url| {
-        let mut request = client.get(url).timeout(timeout);
+        let mut request = client.get(url);
         if let Some(etag) = etag {
             request = request.header(IF_NONE_MATCH, etag);
         }
@@ -91,48 +77,81 @@ fn try_urls<T>(
 ) -> Result<T, String> {
     match request(primary) {
         Err(error) if primary != original => {
-            log::warn!("GitHub mirror failed; retrying the original URL: {error}");
+            log::warn!("download failed; retrying alternate URL: {error}");
             request(original)
         }
         result => result,
     }
 }
 
-pub fn bytes(
+/// Prefer the origin for small, mutable release manifests. A mirror can serve
+/// an older release or return an HTML error page with HTTP 200.
+pub fn manifest<T>(
     client: &Client,
     url: &str,
     max: u64,
-    timeout: std::time::Duration,
-) -> Result<Vec<u8>, String> {
-    with_response(client, url, None, timeout, |response| {
-        crate::update::limited(response, max)
+    parse: impl Fn(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
+    let mirror = crate::APP
+        .get()
+        .and_then(|app| app.config.github_mirror.as_deref());
+    let routed = github_url(url, mirror)?;
+    try_urls(url, &routed, |source| {
+        // Give slow networks more time on the last available route.
+        let timeout = if source == url && routed != url {
+            5
+        } else {
+            15
+        };
+        let response = client
+            .get(source)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .timeout(Duration::from_secs(timeout))
+            .send()
+            .and_then(Response::error_for_status)
+            .map_err(|error| error.to_string())?;
+        parse(&crate::update::limited(response, max)?)
     })
 }
 
 /// Download in resumable ranges. The final path appears only after SHA-256 validation.
-pub fn download(
-    client: &Client,
-    url: &str,
-    path: &Path,
-    size: u64,
-    sha256: &str,
-) -> Result<(), String> {
-    download_with_progress(client, url, path, size, sha256, |_, _| {})
-}
-
 pub fn download_with_progress(
     client: &Client,
     url: &str,
     path: &Path,
     size: u64,
     sha256: &str,
-    mut progress: impl FnMut(u64, u64),
+    mut progress: impl FnMut(i32, &str),
 ) -> Result<(), String> {
     let mirror = crate::APP
         .get()
         .and_then(|app| app.config.github_mirror.as_deref());
     let routed = github_url(url, mirror)?;
-    download_from(client, &routed, url, path, size, sha256, &mut progress)
+    let mut last_update = None::<Instant>;
+    download_from(
+        client,
+        &routed,
+        url,
+        path,
+        size,
+        sha256,
+        &mut |done, total| {
+            if done != 0
+                && done != total
+                && last_update.is_some_and(|time| time.elapsed() < Duration::from_millis(500))
+            {
+                return;
+            }
+            last_update = Some(Instant::now());
+            let percent = (100 * done / total) as i32;
+            let text = format!(
+                "{percent}% · {:.1} / {:.1} MB",
+                done as f64 / 1_048_576.0,
+                total as f64 / 1_048_576.0
+            );
+            progress(percent, &text);
+        },
+    )
 }
 
 fn download_from(

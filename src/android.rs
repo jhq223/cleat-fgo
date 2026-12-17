@@ -2,14 +2,14 @@
 use cleat::android::{
     jni::{
         self, Env, JValue, jni_sig, jni_str,
-        objects::{JObject, JString},
+        objects::{JClass, JObject, JString},
     },
     with_java,
 };
 use std::path::Path;
 
 mod notifications;
-pub use notifications::{DownloadProgress, notify_update};
+pub use notifications::{DownloadProgress, apk_status, clear_apk_notification, data_status};
 
 fn context<'a>(env: &mut Env<'a>) -> jni::errors::Result<JObject<'a>> {
     env.call_static_method(
@@ -97,41 +97,55 @@ pub fn validate_apk(path: &Path, expected_code: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// Register a verified local file with Android's Downloads UI. Android retains
-/// control of the installation prompt and signature checks; no silent install.
-pub fn notify_apk(path: &Path, size: u64) -> Result<(), String> {
-    with_java(|env| {
+/// A Rust worker has the boot class loader. Resolve the packaged UI through
+/// the application's loader, then let it post onto Android's main looper.
+fn dialog_class<'a>(env: &mut Env<'a>, app: &JObject<'a>) -> jni::errors::Result<JClass<'a>> {
+    let loader = env
+        .call_method(
+            app,
+            jni_str!("getClassLoader"),
+            jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )?
+        .l()?;
+    let name = env.new_string("org.cleat.fgo.UpdateDialog")?;
+    let class = env
+        .call_method(
+            loader,
+            jni_str!("loadClass"),
+            jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+            &[JValue::Object(&name)],
+        )?
+        .l()?;
+    JClass::cast_local(env, class)
+}
+
+pub fn prompt_update(label: &str, path: Option<&Path>) -> Result<(), String> {
+    let dialog = with_java(|env| {
         let app = context(env)?;
-        let service = env.new_string("download")?;
-        let manager = env
-            .call_method(
-                &app,
-                jni_str!("getSystemService"),
-                jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
-                &[JValue::Object(&service)],
-            )?
-            .l()?;
-        let title = env.new_string("FGO 更新已下载")?;
-        let description = env.new_string("点击后由系统确认安装")?;
-        let mime = env.new_string("application/vnd.android.package-archive")?;
-        let path = env.new_string(path.to_string_lossy())?;
-        env.call_method(
-            &manager,
-            jni_str!("addCompletedDownload"),
-            jni_sig!(
-                "(Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;Ljava/lang/String;JZ)J"
-            ),
-            &[
-                JValue::Object(&title),
-                JValue::Object(&description),
-                JValue::Bool(false),
-                JValue::Object(&mime),
-                JValue::Object(&path),
-                JValue::Long(size as i64),
-                JValue::Bool(true),
-            ],
+        let class = dialog_class(env, &app)?;
+        let label = env.new_string(label)?;
+        let file = match path {
+            Some(path) => JObject::from(env.new_string(path.to_string_lossy())?),
+            None => JObject::null(),
+        };
+        env.call_static_method(
+            &class,
+            jni_str!("show"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+            &[JValue::Object(&label), JValue::Object(&file)],
         )?;
         Ok(())
-    })
-    .map_err(|e| e.to_string())
+    });
+    let notification = notifications::notify_update(label, path);
+    if let Err(error) = &notification {
+        log::warn!("APK notification: {error}");
+    }
+    if let Err(error) = dialog {
+        log::warn!("APK dialog: {error}");
+        if !matches!(notification, Ok(true)) {
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
 }

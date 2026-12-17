@@ -56,6 +56,8 @@ fn main() -> cleat::Result<()> {
     })
     .map_err(|_| cleat::Error::Bridge("FGO module already initialized".into()))?;
     hooks::install();
+    #[cfg(target_os = "android")]
+    std::thread::spawn(apk_update::run);
     std::thread::spawn(|| {
         if let Some(app) = APP.get() {
             app.reload();

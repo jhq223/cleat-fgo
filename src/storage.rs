@@ -64,6 +64,32 @@ pub fn repair_permissions(base: &Path) {
     }
 }
 
+pub fn is_digest(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Only remove regular files with names owned by this updater. Cleanup is
+/// best effort and must never prevent a verified update from being used.
+pub fn prune_files(directory: &Path, obsolete: impl Fn(&str) -> bool) {
+    let Ok(metadata) = fs::symlink_metadata(directory) else {
+        return;
+    };
+    if !metadata.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(&obsolete)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+            && let Err(error) = fs::remove_file(entry.path())
+        {
+            log::warn!("cleanup {}: {error}", entry.path().display());
+        }
+    }
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("file has no parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
