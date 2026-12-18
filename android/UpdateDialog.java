@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -88,7 +89,13 @@ public final class UpdateDialog {
                 return;
             }
             dismiss();
-            AlertDialog.Builder builder = new AlertDialog.Builder(activity)
+            // FGO uses Holo.Light on Android 12+. Use the device theme for our dialogs.
+            int nightMode = activity.getResources().getConfiguration().uiMode
+                    & Configuration.UI_MODE_NIGHT_MASK;
+            int dialogTheme = nightMode == Configuration.UI_MODE_NIGHT_YES
+                    ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                    : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+            AlertDialog.Builder builder = new AlertDialog.Builder(activity, dialogTheme)
                     .setTitle(prompt ? "FGO 有新版本" : "FGO 更新进度")
                     .setMessage(message(progress))
                     .setNegativeButton("退出游戏", (d, button) -> activity.finishAndRemoveTask());
